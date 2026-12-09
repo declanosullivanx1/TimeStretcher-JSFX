@@ -1,0 +1,160 @@
+desc:Live Granular Time-Stretcher Extreme (Carbon / Sub-Range DSP)
+//tags: granular time-stretch live pitch-shift microsound
+//author: AudioDSP
+
+slider1:1.0<0.005,50.0,0.005:log>Time Stretch Ratio
+slider2:70.0<0.01,2000.0,0.01:log>Grain Length (ms)
+slider3:0<-4,4,1>Pitch: Octaves
+slider4:0<-11,11,1>Pitch: Semitones
+slider5:0<-100,100,1>Pitch: Cents
+slider6:10<0,500,1>Spray / Jitter (ms)
+slider7:0<0,1,1{Live Continuous,Freeze Buffer}>Buffer Mode
+slider8:100<0,100,1>Dry/Wet Mix (%)
+
+in_pin:Input L
+in_pin:Input R
+out_pin:Output L
+out_pin:Output R
+
+@init
+MAX_SEC = 6.0;
+buf_len = floor(srate * MAX_SEC);
+
+// Dynamic Memory Allocation: Control variables mapped safely to 0..99
+NUM_GRAINS = 4;
+g_active = 0;
+g_pos    = g_active + NUM_GRAINS;
+g_len    = g_pos    + NUM_GRAINS;
+g_read   = g_len    + NUM_GRAINS;
+g_rate   = g_read   + NUM_GRAINS;
+
+// Audio Ring Buffers positioned safely after control block
+buf_l = 1000;
+buf_r = buf_l + buf_len + 1000;
+
+write_pos = 0;
+analysis_head = 0.0;
+pi = 3.141592653589793;
+
+i = 0;
+loop(NUM_GRAINS,
+  g_active[i] = 0;
+  g_pos[i] = 0.0;
+  g_len[i] = 1000.0;
+  g_read[i] = 0.0;
+  g_rate[i] = 1.0;
+  i += 1;
+);
+
+grain_idx = 0;
+sample_countdown = 0.0;
+
+@slider
+stretch = slider1;
+
+// Grain length conversion with strict anti-collapse floor (>= 4 samples)
+grain_len_samples = max(4.0, (slider2 / 1000.0) * srate);
+hop_samples = max(1.0, grain_len_samples / NUM_GRAINS);
+
+// Full Tri-Layer Pitch Transposition: 2^(Oct + Semi/12 + Cent/1200)
+pitch_exponent = slider3 + (slider4 / 12.0) + (slider5 / 1200.0);
+pitch_rate = pow(2.0, pitch_exponent);
+
+spray_samples = (slider6 / 1000.0) * srate;
+freeze = slider7;
+wet_gain = slider8 / 100.0;
+dry_gain = 1.0 - wet_gain;
+
+// 4-voice 75% overlap Hann normalization factor (1.0 / 2.0 = 0.5)
+ola_gain = 0.5 * wet_gain;
+
+@sample
+in_l = spl0;
+in_r = spl1;
+
+freeze == 0 ? (
+  buf_l[write_pos] = in_l;
+  buf_r[write_pos] = in_r;
+  write_pos = (write_pos + 1) % buf_len;
+
+  // Analysis head tracks dynamically based on stretch
+  analysis_head = (analysis_head + (1.0 / stretch)) % buf_len;
+
+  // Circular lag boundary enforcement
+  lag = (write_pos - analysis_head + buf_len) % buf_len;
+  min_lag = max(16.0, grain_len_samples * 1.5);
+  max_lag = buf_len - min_lag;
+
+  lag < min_lag ? (
+    analysis_head = (write_pos - max_lag + buf_len) % buf_len;
+  ) : lag > max_lag ? (
+    analysis_head = (write_pos - min_lag + buf_len) % buf_len;
+  );
+) : (
+  // Freeze Mode: Loop analysis head continuously across buffer
+  analysis_head = (analysis_head + (1.0 / stretch)) % buf_len;
+);
+
+// Grain Spawn Scheduler
+sample_countdown -= 1.0;
+sample_countdown <= 0.0 ? (
+  sample_countdown = hop_samples;
+
+  jitter = (rand(2.0) - 1.0) * spray_samples;
+  spawn_pos = analysis_head + jitter;
+  
+  while (spawn_pos < 0.0) (
+    spawn_pos += buf_len;
+  );
+  spawn_pos = spawn_pos % buf_len;
+
+  g_active[grain_idx] = 1;
+  g_pos[grain_idx] = 0.0;
+  g_len[grain_idx] = grain_len_samples;
+  g_read[grain_idx] = spawn_pos;
+  g_rate[grain_idx] = pitch_rate;
+
+  grain_idx = (grain_idx + 1) % NUM_GRAINS;
+);
+
+// Grain Synthesis & Overlap-Add
+acc_l = 0.0;
+acc_r = 0.0;
+
+gi = 0;
+loop(NUM_GRAINS,
+  g_active[gi] ? (
+    // Raised-cosine Hann evaluation
+    w_idx = g_pos[gi] / g_len[gi];
+    win = 0.5 * (1.0 - cos(2.0 * pi * w_idx));
+
+    // Linear fractional interpolation
+    r_pos = g_read[gi];
+    base_idx = floor(r_pos);
+    frac = r_pos - base_idx;
+    idx1 = base_idx % buf_len;
+    idx2 = (base_idx + 1) % buf_len;
+
+    spl_l = buf_l[idx1] * (1.0 - frac) + buf_l[idx2] * frac;
+    spl_r = buf_r[idx1] * (1.0 - frac) + buf_r[idx2] * frac;
+
+    acc_l += spl_l * win;
+    acc_r += spl_r * win;
+
+    // Advance playback head
+    g_pos[gi] += 1.0;
+    g_read[gi] = (g_read[gi] + g_rate[gi]) % buf_len;
+
+    g_pos[gi] >= g_len[gi] ? (
+      g_active[gi] = 0;
+    );
+  );
+  gi += 1;
+);
+
+// Mix & Saturation Limiter
+out_l = (in_l * dry_gain) + (acc_l * ola_gain);
+out_r = (in_r * dry_gain) + (acc_r * ola_gain);
+
+spl0 = max(-1.0, min(1.0, out_l));
+spl1 = max(-1.0, min(1.0, out_r));
